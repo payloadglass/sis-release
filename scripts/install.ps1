@@ -1,3 +1,10 @@
+param(
+  # Pin a release: `.\install.ps1 -Version 0.6.9`. When piped through `iex` there is no way to
+  # pass a parameter, so the environment variable is the supported spelling there:
+  #   $env:SIS_INSTALL_VERSION = "0.6.9"; irm .../install.ps1 | iex
+  [string]$Version = $env:SIS_INSTALL_VERSION
+)
+
 $ErrorActionPreference = "Stop"
 
 $repo = $env:SIS_GITHUB_REPO
@@ -13,22 +20,46 @@ if ([string]::IsNullOrWhiteSpace($installDir)) {
 $target = "x86_64-pc-windows-msvc"
 $ext = "zip"
 
+# A pin is normalised to the tag spelling the releases use (`v0.6.9`) and validated before it is
+# interpolated into a URL: a release tag is the only thing this accepts.
+$pinnedTag = $null
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+  $pinnedTag = $Version.Trim()
+  if (-not $pinnedTag.StartsWith("v")) {
+    $pinnedTag = "v$pinnedTag"
+  }
+  if ($pinnedTag -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "Invalid release tag: $Version"
+  }
+}
+
 # Stable by default: /releases/latest returns the newest non-draft,
 # non-prerelease release. The list includes prereleases (newest first), so it
-# is used only when explicitly requested.
-if ($env:SIS_INSTALL_PRERELEASE -eq "1") {
+# is used only when explicitly requested. A pinned tag chooses the release
+# itself, so neither rule applies to it.
+if ($pinnedTag) {
+  Write-Host "Installing pinned release $pinnedTag"
+  $apiUrl = "https://api.github.com/repos/$repo/releases/tags/$pinnedTag"
+} elseif ($env:SIS_INSTALL_PRERELEASE -eq "1") {
   Write-Host "Installing newest release including prereleases (SIS_INSTALL_PRERELEASE=1)"
   $apiUrl = "https://api.github.com/repos/$repo/releases?per_page=20"
 } else {
   Write-Host "Installing latest stable release"
   $apiUrl = "https://api.github.com/repos/$repo/releases/latest"
 }
-$response = Invoke-RestMethod -Headers @{"User-Agent" = "sis-install"} -Uri $apiUrl
+try {
+  $response = Invoke-RestMethod -Headers @{"User-Agent" = "sis-install"} -Uri $apiUrl
+} catch {
+  if ($pinnedTag) {
+    throw "Release $pinnedTag was not found in $repo. List the published tags with: gh release list --repo $repo"
+  }
+  throw
+}
 if ($response -is [System.Collections.IDictionary] -and $response.message) {
   throw "GitHub API error: $($response.message)"
 }
-# /releases/latest returns one object, the list returns an array; wrap so the
-# loop below handles both.
+# /releases/latest and /releases/tags/<tag> return one object, the list returns an array; wrap so
+# the loop below handles both.
 $releases = @($response)
 $suffix = "-$target.$ext"
 $release = $null
@@ -49,6 +80,9 @@ foreach ($entry in $releases) {
   }
 }
 if (-not $asset) {
+  if ($pinnedTag) {
+    throw "No release asset for $target in $pinnedTag ($repo)"
+  }
   throw "No release asset found for $target"
 }
 

@@ -1,7 +1,79 @@
 #!/usr/bin/env sh
 # POSIX sh: -e (exit on error) and -u (error on unset vars) are portable.
 # pipefail is NOT POSIX (it breaks under dash), so it is deliberately omitted.
+#
+# Distribution copy: payloadglass/sis-release/scripts/install.sh. This is the source copy; the two
+# must stay identical (F2542 — the publish step is manual today).
 set -eu
+
+usage() {
+  cat <<'USAGE'
+Install the sis CLI from GitHub releases.
+
+Usage: install.sh [--version <tag>]
+
+  --version <tag>        Install a specific release instead of the latest stable one.
+                         Accepts v0.6.9, 0.6.9, or a prerelease tag such as v0.7.0-beta.1.
+                         A pinned tag is installed whether or not it is a prerelease;
+                         SIS_INSTALL_PRERELEASE is not consulted.
+  -h, --help             Show this help.
+
+Environment:
+  SIS_INSTALL_VERSION    Same as --version (the flag wins when both are given). Convenient
+                         when piping:
+                           curl -fsSL .../install.sh | SIS_INSTALL_VERSION=0.6.9 sh
+  SIS_INSTALL_DIR        Install directory (default: ~/.local/bin).
+  SIS_GITHUB_REPO        Distribution repository (default: payloadglass/sis-release).
+  SIS_INSTALL_PRERELEASE=1
+                         Install the newest release including prereleases. Ignored when a
+                         version is pinned, because the pin already chooses the release.
+USAGE
+}
+
+requested_version="${SIS_INSTALL_VERSION:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "Error: --version needs a release tag, for example --version 0.6.9" >&2
+        exit 1
+      fi
+      requested_version="$2"
+      shift 2
+      ;;
+    --version=*)
+      requested_version="${1#--version=}"
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown argument: $1" >&2
+      echo "Run 'install.sh --help' for usage." >&2
+      exit 1
+      ;;
+  esac
+done
+
+# A pin is normalised to the tag spelling the releases use (`v0.6.9`) and validated before it is
+# interpolated into a URL: a release tag is the only thing this accepts, so a value carrying `/`,
+# `..` or a query separator is refused rather than requested.
+pinned_tag=""
+if [ -n "$requested_version" ]; then
+  pinned_tag="$requested_version"
+  case "$pinned_tag" in
+    v*) ;;
+    *) pinned_tag="v$pinned_tag" ;;
+  esac
+  case "$pinned_tag" in
+    *[!A-Za-z0-9._-]*)
+      echo "Error: invalid release tag: $requested_version" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 REPO="${SIS_GITHUB_REPO:-payloadglass/sis-release}"
 INSTALL_DIR="${SIS_INSTALL_DIR:-$HOME/.local/bin}"
@@ -40,57 +112,71 @@ esac
 # SIS_TEST_ARCHIVE is for testing only: a local .tar.gz to install from instead
 # of querying GitHub and downloading. Not a supported user-facing option.
 if [ -z "${SIS_TEST_ARCHIVE:-}" ]; then
-# Stable by default: /releases/latest returns the newest non-draft,
-# non-prerelease release as a single object. The releases list includes
-# prereleases (newest first), so it is used only when explicitly requested.
-if [ "${SIS_INSTALL_PRERELEASE:-}" = "1" ]; then
-  echo "Installing newest release including prereleases (SIS_INSTALL_PRERELEASE=1)"
-  api_url="https://api.github.com/repos/$REPO/releases?per_page=20"
-else
-  echo "Installing latest stable release"
-  api_url="https://api.github.com/repos/$REPO/releases/latest"
-fi
-release_json="$(curl -fsSL -H "User-Agent: sis-install" "$api_url")" || {
-  echo "Failed to query GitHub releases for $REPO" >&2
-  exit 1
-}
-if [ -z "$release_json" ]; then
-  echo "Empty response from GitHub releases API for $REPO" >&2
-  exit 1
-fi
-if printf "%s" "$release_json" | grep -q "API rate limit exceeded"; then
-  echo "Error: GitHub API rate limit exceeded. Try again later or use a GitHub token:" >&2
-  echo "  export GITHUB_TOKEN=...   # then re-run the installer" >&2
-  exit 1
-fi
+  if [ -n "$pinned_tag" ]; then
+    echo "Installing pinned release $pinned_tag"
+    api_url="https://api.github.com/repos/$REPO/releases/tags/$pinned_tag"
+  elif [ "${SIS_INSTALL_PRERELEASE:-}" = "1" ]; then
+    # Stable by default: /releases/latest returns the newest non-draft,
+    # non-prerelease release as a single object. The releases list includes
+    # prereleases (newest first), so it is used only when explicitly requested.
+    echo "Installing newest release including prereleases (SIS_INSTALL_PRERELEASE=1)"
+    api_url="https://api.github.com/repos/$REPO/releases?per_page=20"
+  else
+    echo "Installing latest stable release"
+    api_url="https://api.github.com/repos/$REPO/releases/latest"
+  fi
+  release_json="$(curl -fsSL -H "User-Agent: sis-install" "$api_url")" || {
+    if [ -n "$pinned_tag" ]; then
+      echo "Error: release $pinned_tag was not found in $REPO." >&2
+      echo "List the published tags with: gh release list --repo $REPO" >&2
+    else
+      echo "Failed to query GitHub releases for $REPO" >&2
+    fi
+    exit 1
+  }
+  if [ -z "$release_json" ]; then
+    echo "Empty response from GitHub releases API for $REPO" >&2
+    exit 1
+  fi
+  if printf "%s" "$release_json" | grep -q "API rate limit exceeded"; then
+    echo "Error: GitHub API rate limit exceeded. Try again later or use a GitHub token:" >&2
+    echo "  export GITHUB_TOKEN=...   # then re-run the installer" >&2
+    exit 1
+  fi
 
-suffix="-$target.$ext"
-# Pre-declare so the script is safe under `set -u` even when the read below
-# consumes no lines (no matching asset found).
-asset_name=""
-url=""
-tag=""
-{
-  read -r asset_name
-  read -r url
-} <<EOF_META
-$(printf "%s" "$release_json" | awk -v suffix="$suffix" '
-  # The GitHub API returns either the releases array (prerelease opt-in) or a
-  # single release object (/releases/latest) as one minified line, so we
-  # walk every "name":"..." occurrence on the record rather than assuming one
-  # asset per line. The first CLI asset (sis-<tag>-<target>.<ext>) wins; the
-  # companion sis-app-* artefact is skipped.
+  suffix="-$target.$ext"
+  # Pre-declare so the script is safe under `set -u` even when the read below
+  # consumes no lines (no matching asset found).
+  asset_name=""
+  url=""
+  tag=""
+  {
+    # `|| true` on both reads: an empty extraction is reported by the `-z "$url"` check below,
+    # and under `set -e` a bare `read` hitting EOF would exit here with no message at all.
+    read -r asset_name || true
+    read -r url || true
+  } <<EOF_META
+$(printf "%s" "$release_json" | tr -d '\r\n' | awk -v suffix="$suffix" '
+  # The API returns the releases array (prerelease opt-in) or a single release object
+  # (/releases/latest, /releases/tags/<tag>). JSON whitespace is not part of the contract, and it
+  # is not even consistent between those endpoints: measured on 2026-11-05, /releases/latest came
+  # back minified (`"name":"..."`) while /releases/tags/<tag> came back pretty-printed across 223
+  # lines (`"name": "..."`). Literal newlines are removed above (JSON escapes newlines INSIDE
+  # strings, so none are lost) and the field regexes below allow whitespace around the colon.
+  #
+  # Every name occurrence on the record is walked so the first CLI asset
+  # (sis-<tag>-<target>.<ext>) wins; the companion sis-app-* artefact is skipped.
   {
     rest = $0
-    while (match(rest, "\"name\":\"sis-[^\"]*" suffix "\"")) {
+    while (match(rest, "\"name\"[[:space:]]*:[[:space:]]*\"sis-[^\"]*" suffix "\"")) {
       name = substr(rest, RSTART, RLENGTH)
-      sub(/.*"name":"/, "", name)
-      sub(/".*/, "", name)
+      sub(/^.*:[[:space:]]*"/, "", name)
+      sub(/"$/, "", name)
       after = substr(rest, RSTART + RLENGTH)
-      if (name !~ /^sis-app-/ && match(after, "\"browser_download_url\":\"[^\"]+\"")) {
+      if (name !~ /^sis-app-/ && match(after, "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"[^\"]+\"")) {
         url = substr(after, RSTART, RLENGTH)
-        sub(/.*"browser_download_url":"/, "", url)
-        sub(/".*/, "", url)
+        sub(/^.*:[[:space:]]*"/, "", url)
+        sub(/"$/, "", url)
         print name
         print url
         exit
@@ -100,23 +186,25 @@ $(printf "%s" "$release_json" | awk -v suffix="$suffix" '
   }
 ')
 EOF_META
-if [ -n "${asset_name:-}" ]; then
-  tag="${asset_name#sis-}"
-  tag="${tag%-$target.$ext}"
-fi
-
-URL=$url
-echo "Reading from repo $REPO, url $URL"
-
-if [ -z "$url" ]; then
-  if printf "%s" "$release_json" | grep -q "\"message\""; then
-    echo "Error: GitHub API response error:" >&2
-    printf "%s\n" "$release_json" | sed -n '1,5p' >&2
-  else
-    echo "No release asset found for $target" >&2
+  if [ -n "${asset_name:-}" ]; then
+    tag="${asset_name#sis-}"
+    tag="${tag%-$target.$ext}"
   fi
-  exit 1
-fi
+
+  URL=$url
+  echo "Reading from repo $REPO, url $URL"
+
+  if [ -z "$url" ]; then
+    if printf "%s" "$release_json" | grep -q "\"message\""; then
+      echo "Error: GitHub API response error:" >&2
+      printf "%s\n" "$release_json" | sed -n '1,5p' >&2
+    elif [ -n "$pinned_tag" ]; then
+      echo "No release asset for $target in $pinned_tag ($REPO)" >&2
+    else
+      echo "No release asset found for $target" >&2
+    fi
+    exit 1
+  fi
 fi
 
 tmpdir="$(mktemp -d)"
@@ -178,6 +266,27 @@ if [ "$actual" != "$expected" ]; then
 fi
 echo "Verified $archive_name against SHA256SUMS"
 
+# Attestation: SHA256SUMS comes from the same release as the archive, so it cannot catch a
+# compromised release. `gh attestation verify` checks the Sigstore build-provenance attestation
+# stored in the release repo. A rejected attestation aborts; an absent `gh` only prints how to
+# verify by hand. SIS_TEST_ARCHIVE installs are local test archives and have no attestation.
+if [ "${SIS_SKIP_ATTESTATION:-}" = "1" ]; then
+  echo "note: attestation check skipped (SIS_SKIP_ATTESTATION=1)"
+elif [ -z "${SIS_TEST_ARCHIVE:-}" ]; then
+  if command -v gh >/dev/null 2>&1; then
+    if ! gh attestation verify "$archive" --repo "$REPO" >/dev/null; then
+      echo "Error: attestation verification failed for $archive_name against $REPO; nothing was installed." >&2
+      echo "Causes: the archive was altered; or this release has no attestation yet (just published, or older" >&2
+      echo "than the attestation workflow); or gh is not logged in (gh auth login). To skip this check" >&2
+      echo "deliberately after verifying by other means, set SIS_SKIP_ATTESTATION=1." >&2
+      exit 1
+    fi
+    echo "Verified $archive_name attestation ($REPO)"
+  else
+    echo "note: attestation not verified (gh is not installed). To verify: gh attestation verify $archive_name --repo $REPO"
+  fi
+fi
+
 tar -C "$tmpdir" -xzf "$archive"
 
 # INSTALL_DIR is already resolved at the top (SIS_INSTALL_DIR or ~/.local/bin).
@@ -188,8 +297,8 @@ install -m 755 "$tmpdir/$bin_name" "$INSTALL_DIR/$bin_name"
 # `sis sanitize release` looks for sis-cdr-worker in the same directory as sis,
 # so install it there. Archives before the release that first shipped it
 # (e.g. v0.7.0-beta.1, v0.6.9) do not contain it.
-# Integrity: this script verifies no checksums for sis either; the worker comes from the same
-# downloaded archive, so it gets exactly the same treatment as sis.
+# Integrity: the worker comes from the same archive that was verified above (SHA256SUMS, and the
+# attestation when gh is available), so it gets exactly the same treatment as sis.
 worker_name="sis-cdr-worker"
 if [ -f "$tmpdir/$worker_name" ]; then
   install -m 755 "$tmpdir/$worker_name" "$INSTALL_DIR/$worker_name"
